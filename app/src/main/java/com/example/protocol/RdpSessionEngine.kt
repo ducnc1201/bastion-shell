@@ -28,12 +28,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Pure-Kotlin MS-RDPBCGR (Remote Desktop Protocol) engine over TPKT / X.224 / TLS:
- * - X.224 Connection Request/Confirm with TLS (PROTOCOL_SSL) or Standard RDP Security
+ * Pure-Kotlin MS-RDPBCGR (Remote Desktop Protocol) engine over TPKT / X.224 / TLS / CredSSP (NLA):
+ * - X.224 Connection Request/Confirm supporting CredSSP/NLA (PROTOCOL_HYBRID), TLS (PROTOCOL_SSL), and Standard RDP
+ * - Full CredSSP v3/v6 + NTLMv2 Network Level Authentication via [RdpCredSspClient]
  * - MCS Connect-Initial / Erect Domain / Attach User / Channel Join sequence
- * - Client Info PDU, Demand Active / Confirm Active capability exchange
- * - Slow-path & Fast-path Bitmap Surface updates (16/24/32-bit raw bitmap tiles) + Mouse/Keyboard input PDUs
- * - Detailed protocol diagnostics when a host enforces NLA-only CredSSP or proprietary H.264 RemoteFX
+ * - Client Info PDU, Demand Active / Confirm Active + Connection Finalization (Synchronize, Control, FontList)
+ * - Slow-path & multi-record Fast-path Bitmap updates (16/24/32-bit raw + Interleaved RLE decompression) + Mouse/Keyboard input PDUs
  */
 class RdpSessionEngine(
   private val profile: SessionProfile,
@@ -66,6 +66,8 @@ class RdpSessionEngine(
   private var ioChannelId = 1003
   private var shareId = 0
   private val writeLock = Any()
+  private val fpFragmentBuffer = ByteArrayOutputStream()
+  private var fpFragmentCode = -1
 
   private fun log(msg: String) {
     _diagnosticsLog.value = (_diagnosticsLog.value + msg).takeLast(50)
@@ -82,20 +84,23 @@ class RdpSessionEngine(
         val tcp = Socket()
         tcp.tcpNoDelay = true
         tcp.connect(InetSocketAddress(profile.host.trim(), profile.port), 15_000)
-        tcp.soTimeout = 15_000
+        tcp.soTimeout = 20_000
         rawSocket = tcp
 
         val plainIn = DataInputStream(BufferedInputStream(tcp.getInputStream()))
         val plainOut = DataOutputStream(BufferedOutputStream(tcp.getOutputStream()))
 
-        // 1. X.224 Connection Request with RDP Negotiation Request (TLS | Standard RDP)
-        sendX224ConnectionRequest(plainOut, requestedProtocols = PROTOCOL_SSL or PROTOCOL_RDP)
+        // 1. X.224 Connection Request advertising NLA (PROTOCOL_HYBRID) | TLS | Standard RDP
+        val requestedProtos = PROTOCOL_HYBRID or PROTOCOL_SSL or PROTOCOL_RDP
+        sendX224ConnectionRequest(plainOut, requestedProtocols = requestedProtos)
         val confirm = readTpktPacket(plainIn)
         val selectedProto = parseX224ConfirmProtocol(confirm)
-        log("X.224 Connection Confirm received — selected security protocol: 0x${selectedProto.toString(16)}")
+        val useTls = (selectedProto and (PROTOCOL_SSL or PROTOCOL_HYBRID)) != 0
+        val useNla = (selectedProto and PROTOCOL_HYBRID) != 0
+        log("X.224 Confirm — selected security: 0x${selectedProto.toString(16)} (TLS=$useTls, NLA=$useNla)")
 
-        // 2. Upgrade socket to TLS when server chooses PROTOCOL_SSL
-        val activeSocket: Socket = if ((selectedProto and PROTOCOL_SSL) != 0) {
+        // 2. Upgrade socket to TLS when server chooses PROTOCOL_SSL or PROTOCOL_HYBRID
+        val activeSocket: Socket = if (useTls) {
           log("Upgrading RDP transport to TLS...")
           val sslCtx = createRdpTlsContext()
           val sslSock = sslCtx.socketFactory.createSocket(tcp, profile.host.trim(), profile.port, true) as SSLSocket
@@ -109,6 +114,19 @@ class RdpSessionEngine(
         val input = DataInputStream(BufferedInputStream(activeSocket.getInputStream()))
         val output = DataOutputStream(BufferedOutputStream(activeSocket.getOutputStream()))
         outStream = output
+
+        // 2b. Perform CredSSP v3/v6 + NTLMv2 NLA authentication when PROTOCOL_HYBRID is selected
+        if (useNla) {
+          RdpCredSspClient.authenticate(
+            sslSocket = activeSocket as SSLSocket,
+            input = input,
+            output = output,
+            rawUsername = profile.username,
+            password = profile.secrets.password,
+            explicitDomain = profile.secrets.rdpDomain,
+            log = ::log,
+          )
+        }
 
         // 3. MCS Connect-Initial + Server Response
         sendMcsConnectInitial(output, width, height, selectedProto)
@@ -132,11 +150,11 @@ class RdpSessionEngine(
         log("Joined MCS channels ($userChannelId, $ioChannelId)")
 
         // 6. Client Info PDU (credentials + domain)
-        sendClientInfoPdu(output)
+        sendClientInfoPdu(output, isNla = useNla)
         log("Sent RDP Client Info PDU for '${profile.username.ifBlank { "Administrator" }}'")
 
         _status.value = ConnectionStatus.CONNECTED
-        publishFrame("${profile.host}:${profile.port} (RDP)")
+        publishFrame("${profile.host}:${profile.port} (RDP${if (useNla) " NLA" else ""})")
 
         // 7. Read Server PDUs (License, Demand Active, Bitmap Updates)
         activeSocket.soTimeout = 0
@@ -144,11 +162,9 @@ class RdpSessionEngine(
           val firstByte = input.read()
           if (firstByte < 0) break
           if (firstByte == 0x03) {
-            // TPKT Slow-Path PDU
             val pkt = readTpktRemainder(input)
             handleSlowPathPdu(pkt, output)
           } else {
-            // Fast-Path Update PDU
             handleFastPathPdu(firstByte, input)
           }
         }
@@ -191,7 +207,6 @@ class RdpSessionEngine(
   override fun sendKeyText(text: String) {
     if (_status.value != ConnectionStatus.CONNECTED) return
     for (ch in text) {
-      // Unicode Keyboard Input Event (INPUT_EVENT_UNICODE = 0x0005)
       sendSlowPathInputEvent(messageType = 0x0005, flags = 0x0000, param1 = ch.code, param2 = 0)
       sendSlowPathInputEvent(messageType = 0x0005, flags = 0x8000, param1 = ch.code, param2 = 0)
     }
@@ -200,9 +215,9 @@ class RdpSessionEngine(
   override fun sendSpecialKey(key: DesktopSpecialKey) {
     if (_status.value != ConnectionStatus.CONNECTED) return
     if (key == DesktopSpecialKey.CTRL_ALT_DEL) {
-      sendScancode(0x1D, down = true)  // Ctrl
-      sendScancode(0x38, down = true)  // Alt
-      sendScancode(0x53, down = true)  // Del
+      sendScancode(0x1D, down = true)
+      sendScancode(0x38, down = true)
+      sendScancode(0x53, down = true)
       sendScancode(0x53, down = false)
       sendScancode(0x38, down = false)
       sendScancode(0x1D, down = false)
@@ -222,29 +237,16 @@ class RdpSessionEngine(
       synchronized(writeLock) {
         try {
           val out = outStream ?: return@launch
-          val pdu = ByteArrayOutputStream()
-          val le = ByteBuffer.allocate(26).order(ByteOrder.LITTLE_ENDIAN)
-          le.putShort(26) // totalLength
-          le.putShort(0x0017) // PDUTYPE_DATAPDU
-          le.putShort(userChannelId.toShort())
-          le.putInt(shareId)
-          le.put(0) // pad
-          le.put(1) // streamId = STREAM_LOW
-          le.putShort(12) // uncompressedLength
-          le.put(0x1C) // PDUTYPE2_INPUT
-          le.put(0) // compressedType
-          le.putShort(0) // compressedLength
-          le.putShort(1) // numEvents
-          le.putShort(0) // pad2
-          pdu.write(le.array())
-          val ev = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
-          ev.putInt(0) // eventTime
-          ev.putShort(messageType.toShort())
-          ev.putShort(flags.toShort())
-          ev.putShort(param1.toShort())
-          ev.putShort(param2.toShort())
-          pdu.write(ev.array())
-          sendMcsSendDataRequest(out, ioChannelId, pdu.toByteArray())
+          val ev = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(1) // numEvents
+            putShort(0) // pad2
+            putInt(0)   // eventTime
+            putShort(messageType.toShort())
+            putShort(flags.toShort())
+            putShort(param1.toShort())
+            putShort(param2.toShort())
+          }.array()
+          sendShareDataPdu(out, pduType2 = 0x1C, payload = ev)
         } catch (_: Exception) {
         }
       }
@@ -252,21 +254,46 @@ class RdpSessionEngine(
   }
 
   private fun handleSlowPathPdu(pkt: ByteArray, output: DataOutputStream) {
-    if (pkt.size < 14) return
-    val pduType = (pkt[8].toInt() and 0xFF) or ((pkt[9].toInt() and 0xFF) shl 8)
+    // TPKT body starts with X.224 DT (3 bytes: 02 F0 80), then MCS SendDataIndication (0x68 ...)
+    if (pkt.size < 16) return
+    val mcsOffset = 3
+    val mcsTag = pkt[mcsOffset].toInt() and 0xFF
+    if ((mcsTag and 0xFC) == 0x20) { // DisconnectProviderUltimatum
+      log("RDP server sent MCS DisconnectProviderUltimatum")
+      return
+    }
+    // Locate MCS SendDataIndication userData payload offset
+    if ((mcsTag and 0xFC) != 0x68) return
+    var pos = mcsOffset + 6 // 0x68 + initiator(2) + channelId(2) + flags(1)
+    if (pos >= pkt.size) return
+    val lenByte = pkt[pos++].toInt() and 0xFF
+    if ((lenByte and 0x80) != 0) pos++ // 2-byte PER length
+    if (pos + 6 > pkt.size) return
+
+    val pduType = (pkt[pos + 2].toInt() and 0xFF) or ((pkt[pos + 3].toInt() and 0xFF) shl 8)
     when (pduType and 0x0F) {
       0x01 -> { // PDUTYPE_DEMANDACTIVEPDU
-        if (pkt.size >= 18) {
-          shareId = ByteBuffer.wrap(pkt, 12, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        if (pos + 10 <= pkt.size) {
+          shareId = ByteBuffer.wrap(pkt, pos + 6, 4).order(ByteOrder.LITTLE_ENDIAN).int
         }
-        log("Demand Active PDU received (shareId=$shareId) — sending Confirm Active + Synchronize")
-        sendConfirmActiveAndSync(output)
+        log("Demand Active PDU received (shareId=$shareId) — sending Confirm Active + Finalization PDUs")
+        synchronized(writeLock) {
+          sendConfirmActiveAndFinalize(output)
+        }
       }
       0x07 -> { // PDUTYPE_DATAPDU
-        if (pkt.size >= 22) {
-          val pduType2 = pkt[20].toInt() and 0xFF
-          if (pduType2 == 0x02) { // PDUTYPE2_UPDATE
-            parseBitmapUpdate(pkt, 24)
+        if (pos + 18 <= pkt.size) {
+          val pduType2 = pkt[pos + 14].toInt() and 0xFF
+          when (pduType2) {
+            0x02 -> parseBitmapUpdate(pkt, pos + 18) // PDUTYPE2_UPDATE
+            0x2F -> { // PDUTYPE2_SET_ERROR_INFO_PDU
+              if (pos + 22 <= pkt.size) {
+                val errInfo = ByteBuffer.wrap(pkt, pos + 18, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                if (errInfo != 0) {
+                  log("RDP server ErrorInfo: 0x${errInfo.toString(16)}")
+                }
+              }
+            }
           }
         }
       }
@@ -279,21 +306,108 @@ class RdpSessionEngine(
       val len2 = input.readUnsignedByte()
       ((len1 and 0x7F) shl 8) or len2
     } else len1
-    val remaining = (totalLen - if ((len1 and 0x80) != 0) 3 else 2).coerceAtLeast(0)
+    val headerLen = if ((len1 and 0x80) != 0) 3 else 2
+    val remaining = (totalLen - headerLen).coerceAtLeast(0)
     if (remaining == 0) return
     val payload = ByteArray(remaining)
     input.readFully(payload)
-    // Fast-path bitmap update code = 0x01
-    if (payload.size >= 6 && (payload[0].toInt() and 0x0F) == 0x01) {
-      parseBitmapUpdate(payload, 3)
+
+    var pos = 0
+    var frameUpdated = false
+    while (pos < payload.size) {
+      val updateHeader = payload[pos++].toInt() and 0xFF
+      val updateCode = updateHeader and 0x0F
+      val fragmentation = (updateHeader shr 4) and 0x03
+      val compression = (updateHeader shr 6) and 0x03
+      if ((compression and 0x02) != 0) {
+        if (pos >= payload.size) break
+        pos++ // compressionFlags
+      }
+      if (pos + 2 > payload.size) break
+      val size = (payload[pos].toInt() and 0xFF) or ((payload[pos + 1].toInt() and 0xFF) shl 8)
+      pos += 2
+      if (size <= 0 || pos + size > payload.size) break
+
+      when (fragmentation) {
+        0 -> { // FASTPATH_FRAGMENT_SINGLE
+          if (dispatchFastPathUpdate(updateCode, payload, pos, size)) frameUpdated = true
+        }
+        2 -> { // FASTPATH_FRAGMENT_FIRST
+          fpFragmentBuffer.reset()
+          fpFragmentCode = updateCode
+          fpFragmentBuffer.write(payload, pos, size)
+        }
+        3 -> { // FASTPATH_FRAGMENT_NEXT
+          if (fpFragmentCode >= 0) fpFragmentBuffer.write(payload, pos, size)
+        }
+        1 -> { // FASTPATH_FRAGMENT_LAST
+          if (fpFragmentCode >= 0) {
+            fpFragmentBuffer.write(payload, pos, size)
+            val assembled = fpFragmentBuffer.toByteArray()
+            val code = fpFragmentCode
+            fpFragmentBuffer.reset()
+            fpFragmentCode = -1
+            if (dispatchFastPathUpdate(code, assembled, 0, assembled.size)) frameUpdated = true
+          }
+        }
+      }
+      pos += size
+    }
+    if (frameUpdated) publishFrame("${profile.host}:${profile.port} (RDP)")
+  }
+
+  private fun dispatchFastPathUpdate(updateCode: Int, data: ByteArray, offset: Int, size: Int): Boolean {
+    return when (updateCode) {
+      0x01 -> parseBitmapUpdate(data, offset, size, publishImmediately = false) // FASTPATH_UPDATETYPE_BITMAP
+      0x04 -> parseSurfaceCommands(data, offset, size) // FASTPATH_UPDATETYPE_SURFCMDS
+      else -> false
     }
   }
 
-  private fun parseBitmapUpdate(buf: ByteArray, offsetStart: Int) {
-    if (offsetStart + 4 > buf.size) return
-    val bb = ByteBuffer.wrap(buf, offsetStart, buf.size - offsetStart).order(ByteOrder.LITTLE_ENDIAN)
+  private fun parseSurfaceCommands(buf: ByteArray, offsetStart: Int, length: Int): Boolean {
+    val end = offsetStart + length
+    var pos = offsetStart
+    var updated = false
+    val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+    while (pos + 2 <= end) {
+      val cmdType = bb.getShort(pos).toInt() and 0xFFFF
+      pos += 2
+      if (cmdType == 0x0001 || cmdType == 0x0006) { // CMDTYPE_SET_SURFACE_BITS / STREAM_SURFACE_BITS
+        if (pos + 20 > end) break
+        val destLeft = bb.getShort(pos).toInt() and 0xFFFF
+        val destTop = bb.getShort(pos + 2).toInt() and 0xFFFF
+        val bpp = buf[pos + 8].toInt() and 0xFF
+        val codecId = bb.getShort(pos + 10).toInt() and 0xFFFF
+        val bw = bb.getShort(pos + 12).toInt() and 0xFFFF
+        val bh = bb.getShort(pos + 14).toInt() and 0xFFFF
+        val dataLen = bb.getInt(pos + 16)
+        pos += 20
+        if (dataLen < 0 || pos + dataLen > end) break
+        if (codecId == 0 && bw > 0 && bh > 0) { // Uncompressed raw surface
+          val data = buf.copyOfRange(pos, pos + dataLen)
+          blitRawTile(destLeft, destTop, bw, bh, bpp.coerceAtLeast(16), data, bottomUp = false)
+          updated = true
+        }
+        pos += dataLen
+      } else if (cmdType == 0x0004) { // CMDTYPE_FRAME_MARKER
+        pos += 6
+      } else {
+        break
+      }
+    }
+    return updated
+  }
+
+  private fun parseBitmapUpdate(
+    buf: ByteArray,
+    offsetStart: Int,
+    maxLength: Int = buf.size - offsetStart,
+    publishImmediately: Boolean = true,
+  ): Boolean {
+    if (offsetStart + 4 > buf.size || maxLength < 4) return false
+    val bb = ByteBuffer.wrap(buf, offsetStart, minOf(maxLength, buf.size - offsetStart)).order(ByteOrder.LITTLE_ENDIAN)
     val updateType = bb.short.toInt() and 0xFFFF
-    if (updateType != 0x0001) return // UPDATETYPE_BITMAP
+    if (updateType != 0x0001) return false // UPDATETYPE_BITMAP
     val rectCount = bb.short.toInt() and 0xFFFF
     var updated = false
     for (i in 0 until rectCount) {
@@ -310,21 +424,273 @@ class RdpSessionEngine(
       if (bitmapLength > bb.remaining()) break
       val data = ByteArray(bitmapLength)
       bb.get(data)
+      if (bw <= 0 || bh <= 0) continue
+
       val compressed = (flags and 0x0001) != 0
-      if (!compressed && bw > 0 && bh > 0) {
-        blitRawTile(destLeft, destTop, bw, bh, bpp, data)
+      val noCompHdr = (flags and 0x0400) != 0
+      if (!compressed) {
+        blitRawTile(destLeft, destTop, bw, bh, bpp, data, bottomUp = true)
         updated = true
+      } else {
+        val rawStart = if (!noCompHdr && data.size >= 8) 8 else 0
+        val decoded = decompressRdpRle(data, rawStart, bw, bh, bpp)
+        if (decoded != null) {
+          blitRawTile(destLeft, destTop, bw, bh, bpp, decoded, bottomUp = true)
+          updated = true
+        }
       }
     }
-    if (updated) publishFrame("${profile.host}:${profile.port} (RDP)")
+    if (updated && publishImmediately) publishFrame("${profile.host}:${profile.port} (RDP)")
+    return updated
   }
 
-  private fun blitRawTile(left: Int, top: Int, bw: Int, bh: Int, bpp: Int, data: ByteArray) {
+  /**
+   * Interleaved RLE Bitmap Decompressor (MS-RDPBCGR §2.2.9.1.1.3.1.2.4) for 16bpp, 24bpp, and 32bpp tiles.
+   */
+  private fun decompressRdpRle(src: ByteArray, startOffset: Int, bw: Int, bh: Int, bpp: Int): ByteArray? {
+    val bytesPerPixel = (bpp / 8).coerceIn(2, 4)
+    val rowBytes = bw * bytesPerPixel
+    val totalPixels = bw * bh
+    val dst = ByteArray(totalPixels * bytesPerPixel)
+
+    var s = startOffset
+    var outPix = 0
+    var fgPel = 0xFFFFFF
+    var insertFg = false
+    var mixMask = 0
+
+    fun writePixel(pixelIndex: Int, value: Int) {
+      if (pixelIndex < 0 || pixelIndex >= totalPixels) return
+      val o = pixelIndex * bytesPerPixel
+      dst[o] = (value and 0xFF).toByte()
+      dst[o + 1] = ((value shr 8) and 0xFF).toByte()
+      if (bytesPerPixel >= 3) dst[o + 2] = ((value shr 16) and 0xFF).toByte()
+      if (bytesPerPixel == 4) dst[o + 3] = 0xFF.toByte()
+    }
+
+    fun readPixelFromDst(pixelIndex: Int): Int {
+      if (pixelIndex < 0 || pixelIndex >= totalPixels) return 0
+      val o = pixelIndex * bytesPerPixel
+      var v = (dst[o].toInt() and 0xFF) or ((dst[o + 1].toInt() and 0xFF) shl 8)
+      if (bytesPerPixel >= 3) v = v or ((dst[o + 2].toInt() and 0xFF) shl 16)
+      return v
+    }
+
+    fun readPixelFromSrc(): Int {
+      if (s + bytesPerPixel > src.size) return 0
+      var v = (src[s].toInt() and 0xFF) or ((src[s + 1].toInt() and 0xFF) shl 8)
+      if (bytesPerPixel >= 3) v = v or ((src[s + 2].toInt() and 0xFF) shl 16)
+      s += bytesPerPixel
+      return v
+    }
+
+    try {
+      while (s < src.size && outPix < totalPixels) {
+        val hdr = src[s++].toInt() and 0xFF
+        val codeHi = hdr ushr 5
+        val code4 = hdr ushr 4
+
+        when {
+          codeHi == 0 -> { // REGULAR_BG_RUN
+            var run = hdr and 0x1F
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 32
+            val isFirstLine = outPix < bw
+            if (insertFg) {
+              val prev = if (isFirstLine) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev xor fgPel)
+              run--
+            }
+            repeat(run.coerceAtMost(totalPixels - outPix)) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev)
+            }
+            insertFg = true
+          }
+          codeHi == 1 -> { // REGULAR_FG_RUN
+            var run = hdr and 0x1F
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 32
+            insertFg = false
+            repeat(run.coerceAtMost(totalPixels - outPix)) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev xor fgPel)
+            }
+          }
+          codeHi == 2 -> { // REGULAR_FGBG_IMAGE
+            var run = (hdr and 0x1F) * 8
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 1
+            insertFg = false
+            var bitsLeft = run
+            while (bitsLeft > 0 && s < src.size && outPix < totalPixels) {
+              mixMask = src[s++].toInt() and 0xFF
+              val count = minOf(8, bitsLeft, totalPixels - outPix)
+              for (b in 0 until count) {
+                val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+                writePixel(outPix++, if (((mixMask shr b) and 1) != 0) prev xor fgPel else prev)
+              }
+              bitsLeft -= count
+            }
+          }
+          codeHi == 3 -> { // REGULAR_COLOR_RUN
+            var run = hdr and 0x1F
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 32
+            insertFg = false
+            val color = readPixelFromSrc()
+            repeat(run.coerceAtMost(totalPixels - outPix)) { writePixel(outPix++, color) }
+          }
+          codeHi == 4 -> { // REGULAR_COLOR_IMAGE
+            var run = hdr and 0x1F
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 32
+            insertFg = false
+            repeat(run.coerceAtMost(totalPixels - outPix)) { writePixel(outPix++, readPixelFromSrc()) }
+          }
+          code4 == 0x0C -> { // LITE_SET_FG_FG_RUN
+            var run = hdr and 0x0F
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 16
+            insertFg = false
+            fgPel = readPixelFromSrc()
+            repeat(run.coerceAtMost(totalPixels - outPix)) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev xor fgPel)
+            }
+          }
+          code4 == 0x0D -> { // LITE_SET_FG_FGBG_IMAGE
+            var run = (hdr and 0x0F) * 8
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 1
+            insertFg = false
+            fgPel = readPixelFromSrc()
+            var bitsLeft = run
+            while (bitsLeft > 0 && s < src.size && outPix < totalPixels) {
+              mixMask = src[s++].toInt() and 0xFF
+              val count = minOf(8, bitsLeft, totalPixels - outPix)
+              for (b in 0 until count) {
+                val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+                writePixel(outPix++, if (((mixMask shr b) and 1) != 0) prev xor fgPel else prev)
+              }
+              bitsLeft -= count
+            }
+          }
+          code4 == 0x0E -> { // LITE_DITHERED_RUN
+            var run = hdr and 0x0F
+            if (run == 0) run = (src[s++].toInt() and 0xFF) + 16
+            insertFg = false
+            val c1 = readPixelFromSrc()
+            val c2 = readPixelFromSrc()
+            repeat(run) {
+              if (outPix < totalPixels) writePixel(outPix++, c1)
+              if (outPix < totalPixels) writePixel(outPix++, c2)
+            }
+          }
+          hdr == 0xF0 -> { // MEGA_MEGA_BG_RUN
+            var run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            if (insertFg && outPix < totalPixels) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev xor fgPel)
+              run--
+            }
+            repeat(run.coerceAtMost(totalPixels - outPix)) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev)
+            }
+            insertFg = true
+          }
+          hdr == 0xF1 -> { // MEGA_MEGA_FG_RUN
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            repeat(run.coerceAtMost(totalPixels - outPix)) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev xor fgPel)
+            }
+          }
+          hdr == 0xF2 -> { // MEGA_MEGA_FGBG_IMAGE
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            var bitsLeft = run
+            while (bitsLeft > 0 && s < src.size && outPix < totalPixels) {
+              mixMask = src[s++].toInt() and 0xFF
+              val count = minOf(8, bitsLeft, totalPixels - outPix)
+              for (b in 0 until count) {
+                val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+                writePixel(outPix++, if (((mixMask shr b) and 1) != 0) prev xor fgPel else prev)
+              }
+              bitsLeft -= count
+            }
+          }
+          hdr == 0xF3 -> { // MEGA_MEGA_COLOR_RUN
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            val c = readPixelFromSrc()
+            repeat(run.coerceAtMost(totalPixels - outPix)) { writePixel(outPix++, c) }
+          }
+          hdr == 0xF4 -> { // MEGA_MEGA_COLOR_IMAGE
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            repeat(run.coerceAtMost(totalPixels - outPix)) { writePixel(outPix++, readPixelFromSrc()) }
+          }
+          hdr == 0xF6 -> { // MEGA_MEGA_SET_FG_RUN
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            fgPel = readPixelFromSrc()
+            repeat(run.coerceAtMost(totalPixels - outPix)) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, prev xor fgPel)
+            }
+          }
+          hdr == 0xF7 -> { // MEGA_MEGA_SET_FGBG_IMAGE
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            fgPel = readPixelFromSrc()
+            var bitsLeft = run
+            while (bitsLeft > 0 && s < src.size && outPix < totalPixels) {
+              mixMask = src[s++].toInt() and 0xFF
+              val count = minOf(8, bitsLeft, totalPixels - outPix)
+              for (b in 0 until count) {
+                val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+                writePixel(outPix++, if (((mixMask shr b) and 1) != 0) prev xor fgPel else prev)
+              }
+              bitsLeft -= count
+            }
+          }
+          hdr == 0xF8 -> { // MEGA_MEGA_DITHERED_RUN
+            val run = (src[s++].toInt() and 0xFF) or ((src[s++].toInt() and 0xFF) shl 8)
+            insertFg = false
+            val c1 = readPixelFromSrc()
+            val c2 = readPixelFromSrc()
+            repeat(run) {
+              if (outPix < totalPixels) writePixel(outPix++, c1)
+              if (outPix < totalPixels) writePixel(outPix++, c2)
+            }
+          }
+          hdr == 0xF9 || hdr == 0xFA -> { // SPECIAL_FGBG_1 (0x03) / SPECIAL_FGBG_2 (0x05)
+            insertFg = false
+            val mask = if (hdr == 0xF9) 0x03 else 0x05
+            val count = minOf(8, totalPixels - outPix)
+            for (b in 0 until count) {
+              val prev = if (outPix < bw) 0 else readPixelFromDst(outPix - bw)
+              writePixel(outPix++, if (((mask shr b) and 1) != 0) prev xor fgPel else prev)
+            }
+          }
+          hdr == 0xFD -> { // SPECIAL_WHITE
+            insertFg = false
+            writePixel(outPix++, 0xFFFFFF)
+          }
+          hdr == 0xFE -> { // SPECIAL_BLACK
+            insertFg = false
+            writePixel(outPix++, 0x000000)
+          }
+          else -> return null
+        }
+      }
+      return if (dst.size == bh * rowBytes) dst else null
+    } catch (_: Exception) {
+      return null
+    }
+  }
+
+  private fun blitRawTile(left: Int, top: Int, bw: Int, bh: Int, bpp: Int, data: ByteArray, bottomUp: Boolean) {
     val bytesPerPixel = (bpp / 8).coerceIn(2, 4)
     val stride = bw * bytesPerPixel
     for (row in 0 until bh) {
-      // RDP raw bitmaps are bottom-up
-      val dstY = top + (bh - 1 - row)
+      val dstY = if (bottomUp) top + (bh - 1 - row) else top + row
       if (dstY !in 0 until height) continue
       val srcRow = row * stride
       for (col in 0 until bw) {
@@ -377,9 +743,9 @@ class RdpSessionEngine(
       .array()
     val x224Len = 6 + cookie.size + negReq.size
     val totalLen = 4 + 1 + x224Len
-    out.writeByte(0x03); out.writeByte(0x00); out.writeShort(totalLen) // TPKT
+    out.writeByte(0x03); out.writeByte(0x00); out.writeShort(totalLen)
     out.writeByte(x224Len)
-    out.writeByte(0xE0) // CR TPDU
+    out.writeByte(0xE0)
     out.writeShort(0); out.writeShort(0); out.writeByte(0)
     out.write(cookie)
     out.write(negReq)
@@ -393,7 +759,10 @@ class RdpSessionEngine(
         val code = ByteBuffer.wrap(pkt, 11, 4).order(ByteOrder.LITTLE_ENDIAN).int
         val detail = when (code) {
           0x01 -> "Server requires TLS security"
-          0x05 -> "Server requires Network Level Authentication (CredSSP/NLA). Disable NLA-only requirement on the remote host to connect with pure-Kotlin RDP."
+          0x02 -> "Server does not allow TLS security"
+          0x03 -> "Server has no valid TLS certificate"
+          0x05 -> "Server requires CredSSP / Network Level Authentication"
+          0x06 -> "Server requires CredSSP with Early User Authorization Result"
           else -> "RDP Negotiation failure code 0x${code.toString(16)}"
         }
         throw SecurityException(detail)
@@ -406,7 +775,6 @@ class RdpSessionEngine(
   }
 
   private fun sendMcsConnectInitial(out: DataOutputStream, w: Int, h: Int, selectedProto: Int) {
-    // GCC Conference Create Request containing CS_CORE, CS_SECURITY, CS_NET
     val csCore = ByteBuffer.allocate(216).order(ByteOrder.LITTLE_ENDIAN).apply {
       putShort(0xC001.toShort()); putShort(216)
       putInt(0x00080004) // RDP 5.0+
@@ -422,9 +790,9 @@ class RdpSessionEngine(
       putShort(0xCA01.toShort()) // postBeta2ColorDepth
       putShort(1) // clientProductId
       putInt(0) // serialNumber
-      putShort(24) // highColorDepth (24-bit)
-      putShort(0x000F) // supportedColorDepths
-      putShort(0x0001) // earlyCapabilityFlags
+      putShort(24) // highColorDepth (24-bit Interleaved RLE)
+      putShort(0x0007) // supportedColorDepths (24bpp | 16bpp | 15bpp)
+      putShort(0x0001) // earlyCapabilityFlags (ERRINFO only; avoid 32bpp Planar codec)
       position(position() + 64) // clientDigProductId
       put(0); put(0)
       putInt(selectedProto)
@@ -445,7 +813,6 @@ class RdpSessionEngine(
 
     val mcsBody = ByteArrayOutputStream().apply {
       write(byteArrayOf(0x04, 0x01, 0x01, 0x04, 0x01, 0x01, 0x01, 0x01, 0xFF.toByte()))
-      // Target, Min, Max domain params
       write(domainParams(34, 2, 0, 1, 0, 1, 0xFFFF, 2))
       write(domainParams(1, 1, 1, 1, 0, 1, 0x0420, 2))
       write(domainParams(0xFFFF, 0xFC17, 0xFFFF, 1, 0, 1, 0xFFFF, 2))
@@ -493,16 +860,32 @@ class RdpSessionEngine(
     )
   }
 
-  private fun sendClientInfoPdu(out: DataOutputStream) {
-    val domainBytes = (profile.secrets.rdpDomain + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
-    val userBytes = (profile.username.ifBlank { "Administrator" } + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
-    val passBytes = (profile.secrets.password + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
+  private fun sendClientInfoPdu(out: DataOutputStream, isNla: Boolean) {
+    val rawUser = profile.username.trim().ifBlank { "Administrator" }
+    val explicitDom = profile.secrets.rdpDomain.trim()
+    val (domainText, userText) = if (explicitDom.isEmpty() && rawUser.contains('\\')) {
+      val idx = rawUser.indexOf('\\')
+      rawUser.substring(0, idx) to rawUser.substring(idx + 1)
+    } else {
+      explicitDom to rawUser
+    }
+    val passText = if (isNla) "" else profile.secrets.password
+
+    val domainBytes = (domainText + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
+    val userBytes = (userText + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
+    val passBytes = (passText + "\u0000").toByteArray(StandardCharsets.UTF_16LE)
     val emptyNull = "\u0000".toByteArray(StandardCharsets.UTF_16LE)
 
+    val flags = 0x00000001 or // INFO_MOUSE
+      0x00000002 or           // INFO_DISABLECTRLALTDEL
+      0x00000010 or           // INFO_UNICODE
+      0x00000020 or           // INFO_MAXIMIZESHELL
+      if (!isNla && passText.isNotEmpty()) 0x00000008 else 0 // INFO_AUTOLOGON
+
     val info = ByteArrayOutputStream()
-    val hdr = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN).apply {
+    val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
       putInt(0) // CodePage
-      putInt(0x00000033 or 0x00000008) // INFO_MOUSE | INFO_UNICODE | INFO_AUTOLOGON
+      putInt(flags)
       putShort((domainBytes.size - 2).toShort())
       putShort((userBytes.size - 2).toShort())
       putShort((passBytes.size - 2).toShort())
@@ -520,33 +903,126 @@ class RdpSessionEngine(
     sendMcsSendDataRequest(out, ioChannelId, info.toByteArray())
   }
 
-  private fun sendConfirmActiveAndSync(out: DataOutputStream) {
-    // Minimal Confirm Active PDU advertising bitmap + input capability
+  private fun sendConfirmActiveAndFinalize(out: DataOutputStream) {
     val sourceDesc = "MSTSC\u0000".toByteArray(StandardCharsets.US_ASCII)
+
+    // 1. General Capability Set (CAPSTYPE_GENERAL = 0x0001, 24 bytes)
+    val capGeneral = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN).apply {
+      putShort(0x0001); putShort(24)
+      putShort(1)      // osMajorType = Windows
+      putShort(3)      // osMinorType = Windows NT
+      putShort(0x0200) // protocolVersion
+      putShort(0)      // pad2octetsA
+      putShort(0)      // generalCompressionTypes
+      putShort(0x0005) // extraFlags = FASTPATH_OUTPUT_SUPPORTED | LONG_CREDENTIALS_SUPPORTED
+      putShort(0); putShort(0); putShort(0)
+      put(0); put(0)   // refreshRectSupport, suppressOutputSupport
+    }.array()
+
+    // 2. Bitmap Capability Set (CAPSTYPE_BITMAP = 0x0002, 28 bytes)
     val capBitmap = ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN).apply {
       putShort(0x0002); putShort(28)
-      putShort(24) // preferredBitsPerPixel
+      putShort(24)     // preferredBitsPerPixel
       putShort(1); putShort(1); putShort(1)
       putShort(width.toShort()); putShort(height.toShort())
-      putShort(0); putShort(1); putShort(0) // bitmapCompressionFlag = 0 (prefer raw)
-      put(0); put(0); putShort(1); putShort(0); putShort(0)
+      putShort(0)      // pad2octets
+      putShort(1)      // desktopResizeFlag
+      putShort(1)      // bitmapCompressionFlag = 1 (we support Interleaved RLE + Raw)
+      put(0); put(0)
+      putShort(1)      // multipleRectangleSupport
+      putShort(0)      // pad2octetsB
     }.array()
-    val body = ByteArrayOutputStream().apply {
-      val header = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
-        putShort((18 + sourceDesc.size + capBitmap.size).toShort())
+
+    // 3. Order Capability Set (CAPSTYPE_ORDER = 0x0003, 88 bytes — disable drawing orders so server sends Bitmap Updates)
+    val capOrder = ByteBuffer.allocate(88).order(ByteOrder.LITTLE_ENDIAN).apply {
+      putShort(0x0003); putShort(88)
+      position(position() + 16) // terminalDescriptor
+      putInt(0)                 // pad4octetsA
+      putShort(1); putShort(20) // desktopSaveXGranularity, YGranularity
+      putShort(0)               // pad2octetsA
+      putShort(1)               // maximumOrderLevel
+      putShort(0)               // numberFonts
+      putShort(0x0022)          // orderFlags (NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT)
+      // 32-byte orderSupport (all 0 -> forces server to send raw/RLE bitmaps!)
+      position(position() + 32)
+      putShort(0); putShort(0)
+      putInt(0); putInt(480 * 480)
+      putShort(0); putShort(0); putShort(0); putShort(0)
+    }.array()
+
+    // 4. Input Capability Set (CAPSTYPE_INPUT = 0x000D, 88 bytes)
+    val capInput = ByteBuffer.allocate(88).order(ByteOrder.LITTLE_ENDIAN).apply {
+      putShort(0x000D); putShort(88)
+      putShort(0x0011) // INPUT_FLAG_SCANCODES | INPUT_FLAG_UNICODE
+      putShort(0)
+      putInt(0x00000409) // keyboardLayout = US
+      putInt(4); putInt(0); putInt(12)
+      position(88)
+    }.array()
+
+    // 5. Share Capability Set (CAPSTYPE_SHARE = 0x0009, 8 bytes)
+    val capShare = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
+      putShort(0x0009); putShort(8)
+      putShort(0); putShort(0)
+    }.array()
+
+    val allCaps = capGeneral + capBitmap + capOrder + capInput + capShare
+    val confirmBody = ByteArrayOutputStream().apply {
+      val header = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).apply {
+        putShort((16 + sourceDesc.size + 4 + allCaps.size).toShort())
         putShort(0x0013) // PDUTYPE_CONFIRMACTIVEPDU
         putShort(userChannelId.toShort())
         putInt(shareId)
         putShort(0x03EA) // originatorId
         putShort(sourceDesc.size.toShort())
-        putShort((4 + capBitmap.size).toShort())
+        putShort((4 + allCaps.size).toShort())
       }.array()
       write(header)
       write(sourceDesc)
-      write(byteArrayOf(0x01, 0x00, 0x00, 0x00)) // numCapabilities = 1
-      write(capBitmap)
+      write(byteArrayOf(0x05, 0x00, 0x00, 0x00)) // numCapabilities = 5
+      write(allCaps)
     }.toByteArray()
-    sendMcsSendDataRequest(out, ioChannelId, body)
+    sendMcsSendDataRequest(out, ioChannelId, confirmBody)
+
+    // Mandatory MS-RDPBCGR Connection Finalization Sequence so Windows starts streaming bitmaps!
+    // A. Client Synchronize PDU (PDUTYPE2_SYNCHRONIZE = 0x1F)
+    val syncPayload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+      .putShort(1) // SYNCMSGTYPE_SYNC
+      .putShort(1002)
+      .array()
+    sendShareDataPdu(out, pduType2 = 0x1F, payload = syncPayload)
+
+    // B. Client Control PDU — Cooperate (PDUTYPE2_CONTROL = 0x14, action = 0x0004)
+    val coopPayload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+      .putShort(0x0004).putShort(0).putInt(0).array()
+    sendShareDataPdu(out, pduType2 = 0x14, payload = coopPayload)
+
+    // C. Client Control PDU — Request Control (PDUTYPE2_CONTROL = 0x14, action = 0x0001)
+    val reqCtrlPayload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+      .putShort(0x0001).putShort(0).putInt(0).array()
+    sendShareDataPdu(out, pduType2 = 0x14, payload = reqCtrlPayload)
+
+    // D. Client Font List PDU (PDUTYPE2_FONTLIST = 0x27)
+    val fontListPayload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+      .putShort(0).putShort(0).putShort(0x0003).putShort(0x0032).array()
+    sendShareDataPdu(out, pduType2 = 0x27, payload = fontListPayload)
+  }
+
+  private fun sendShareDataPdu(out: DataOutputStream, pduType2: Int, payload: ByteArray) {
+    val totalLen = 18 + payload.size
+    val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN).apply {
+      putShort(totalLen.toShort())
+      putShort(0x0017) // PDUTYPE_DATAPDU
+      putShort(userChannelId.toShort())
+      putInt(shareId)
+      put(0) // pad1
+      put(1) // streamId = STREAM_LOW
+      putShort((payload.size + 4).toShort()) // uncompressedLength (pduType2 + compressedType + compressedLength + payload)
+      put(pduType2.toByte())
+      put(0) // compressedType
+      putShort(0) // compressedLength
+    }.array()
+    sendMcsSendDataRequest(out, ioChannelId, hdr + payload)
   }
 
   private fun sendMcsSendDataRequest(out: DataOutputStream, channelId: Int, data: ByteArray) {
@@ -611,5 +1087,6 @@ class RdpSessionEngine(
   companion object {
     private const val PROTOCOL_RDP = 0x00000000
     private const val PROTOCOL_SSL = 0x00000001
+    private const val PROTOCOL_HYBRID = 0x00000002
   }
 }

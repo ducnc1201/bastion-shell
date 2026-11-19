@@ -68,36 +68,49 @@ object Fido2Ctap2Engine {
 
   // --- USB-C HID (CTAPHID) Transport ---
 
+  private fun findFidoHidInterface(device: UsbDevice): Triple<android.hardware.usb.UsbInterface, UsbEndpoint, UsbEndpoint>? {
+    var fallback: Triple<android.hardware.usb.UsbInterface, UsbEndpoint, UsbEndpoint>? = null
+    for (idx in 0 until device.interfaceCount) {
+      val intf = device.getInterface(idx)
+      if (intf.interfaceClass != UsbConstants.USB_CLASS_HID) continue
+      var epIn: UsbEndpoint? = null
+      var epOut: UsbEndpoint? = null
+      for (epIdx in 0 until intf.endpointCount) {
+        val ep = intf.getEndpoint(epIdx)
+        if (ep.type == UsbConstants.USB_ENDPOINT_XFER_INT) {
+          if (ep.direction == UsbConstants.USB_DIR_IN && epIn == null) epIn = ep
+          else if (ep.direction == UsbConstants.USB_DIR_OUT && epOut == null) epOut = ep
+        }
+      }
+      if (epIn != null && epOut != null) {
+        val candidate = Triple(intf, epIn, epOut)
+        // Prefer FIDO CTAPHID interface (subClass=0, protocol=0) over boot keyboard/mouse HID interfaces
+        if (intf.interfaceSubclass == 0 && intf.interfaceProtocol == 0) {
+          return candidate
+        }
+        if (fallback == null) fallback = candidate
+      }
+    }
+    return fallback
+  }
+
   fun findConnectedFidoUsbDevice(context: Context): UsbDevice? {
     val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
     return usbManager.deviceList.values.firstOrNull { device ->
-      (0 until device.interfaceCount).any { idx ->
-        device.getInterface(idx).interfaceClass == UsbConstants.USB_CLASS_HID
-      }
+      findFidoHidInterface(device) != null
     }
   }
 
   suspend fun openUsbTransport(context: Context, device: UsbDevice): CtapTransport = withContext(Dispatchers.IO) {
-    val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+    val appContext = context.applicationContext
+    val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
     if (!usbManager.hasPermission(device)) {
-      val granted = requestUsbPermission(context, usbManager, device)
+      val granted = requestUsbPermission(appContext, usbManager, device)
       if (!granted) throw SecurityException("USB permission denied for FIDO2 security key.")
     }
-    val hidInterface = (0 until device.interfaceCount)
-      .map { device.getInterface(it) }
-      .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_HID }
-      ?: throw IllegalStateException("No HID interface found on USB device.")
+    val (hidInterface, inEp, outEp) = findFidoHidInterface(device)
+      ?: throw IllegalStateException("No FIDO2 CTAPHID interface (IN+OUT interrupt endpoints) found on USB device.")
 
-    var epIn: UsbEndpoint? = null
-    var epOut: UsbEndpoint? = null
-    for (i in 0 until hidInterface.endpointCount) {
-      val ep = hidInterface.getEndpoint(i)
-      if (ep.type == UsbConstants.USB_ENDPOINT_XFER_INT) {
-        if (ep.direction == UsbConstants.USB_DIR_IN) epIn = ep else epOut = ep
-      }
-    }
-    val inEp = epIn ?: throw IllegalStateException("USB FIDO2 IN endpoint missing.")
-    val outEp = epOut ?: throw IllegalStateException("USB FIDO2 OUT endpoint missing.")
     val conn = usbManager.openDevice(device) ?: throw IllegalStateException("Could not open USB FIDO2 device.")
     if (!conn.claimInterface(hidInterface, true)) {
       conn.close()
@@ -117,30 +130,37 @@ object Fido2Ctap2Engine {
     usbManager: UsbManager,
     device: UsbDevice,
   ): Boolean {
+    val appContext = context.applicationContext
     val deferred = CompletableDeferred<Boolean>()
     val receiver = object : BroadcastReceiver() {
       override fun onReceive(ctx: Context?, intent: Intent?) {
         if (intent?.action == ACTION_USB_PERMISSION) {
-          val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+          val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) ||
+            usbManager.hasPermission(device)
           if (!deferred.isCompleted) deferred.complete(granted)
         }
       }
     }
     val filter = IntentFilter(ACTION_USB_PERMISSION)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
     } else {
       @Suppress("DEPRECATION")
-      context.registerReceiver(receiver, filter)
+      appContext.registerReceiver(receiver, filter)
     }
     try {
-      val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-      val pi = PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION), flags)
+      // Android 14+ (API 34+) requires an explicit Intent (with setPackage) when using FLAG_MUTABLE.
+      val permissionIntent = Intent(ACTION_USB_PERMISSION).apply {
+        setPackage(appContext.packageName)
+      }
+      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+      val pi = PendingIntent.getBroadcast(appContext, 0, permissionIntent, flags)
       usbManager.requestPermission(device, pi)
       return deferred.await()
     } finally {
       try {
-        context.unregisterReceiver(receiver)
+        appContext.unregisterReceiver(receiver)
       } catch (_: Exception) {
       }
     }
@@ -182,7 +202,7 @@ object Fido2Ctap2Engine {
     } else null
 
     val algs = if (preferEd25519) listOf(-8, -7) else listOf(-7, -8)
-    val paramsList = algs.map { alg -> mapOf("type" to "public-key", "alg" to alg) }
+    val paramsList = algs.map { alg -> mapOf("alg" to alg, "type" to "public-key") }
     val options = mutableMapOf<String, Any>()
     if (residentKey) options["rk"] = true
     if (userVerificationRequired && pinAuth == null) options["uv"] = true
@@ -211,7 +231,7 @@ object Fido2Ctap2Engine {
       rpId = rpId,
       comment = userLabel,
       residentKey = residentKey,
-      userVerificationRequired = userVerificationRequired || !pin.isNullOrEmpty(),
+      userVerificationRequired = userVerificationRequired,
       transportLabel = transport.label,
     )
   }
@@ -234,7 +254,7 @@ object Fido2Ctap2Engine {
     val reqMap = linkedMapOf<Int, Any>(
       1 to payload.rpId,
       2 to clientDataHash,
-      3 to listOf(mapOf("type" to "public-key", "id" to credId)),
+      3 to listOf(mapOf("id" to credId, "type" to "public-key")),
     )
     val options = mutableMapOf<String, Any>("up" to true)
     if (payload.userVerificationRequired && pinAuth == null) {
@@ -404,12 +424,19 @@ object Fido2Ctap2Engine {
     val status = resp[0].toInt() and 0xFF
     if (status == 0x00) return
     val msg = when (status) {
+      0x11 -> "Security key rejected CBOR encoding (0x11)."
+      0x12 -> "Security key rejected an invalid parameter (0x12)."
+      0x19 -> "Credential already exists on this security key."
+      0x26 -> "Requested algorithm is not supported by this security key."
+      0x27 -> "Operation denied by security key."
+      0x2D -> "Security key user presence check timed out."
       0x2E -> "No matching credential found on this security key."
       0x31 -> "Incorrect FIDO2 PIN."
       0x32 -> "FIDO2 PIN blocked. Reset security key PIN."
-      0x33 -> "FIDO2 PIN required — enter your security key PIN."
-      0x36 -> "FIDO2 PIN required for this operation."
-      0x2D -> "Security key user presence check timed out."
+      0x33 -> "FIDO2 PIN authentication invalid — check your PIN."
+      0x34 -> "FIDO2 PIN temporarily blocked — unplug and replug your security key."
+      0x35 -> "No FIDO2 PIN is set on this key — leave the PIN field empty."
+      0x36 -> "FIDO2 PIN required for this operation — enter your security key PIN."
       else -> "FIDO2 security key returned CTAP2 error 0x${status.toString(16).uppercase()}"
     }
     throw SecurityException(msg)
@@ -439,6 +466,7 @@ object Fido2Ctap2Engine {
     private val epOut: UsbEndpoint,
   ) : CtapTransport {
     private var cid: ByteArray = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())
+    private val packetSize = epOut.maxPacketSize.coerceIn(64, 64)
 
     fun initializeChannel() {
       val nonce = ByteArray(8).also { SecureRandom().nextBytes(it) }
@@ -452,7 +480,6 @@ object Fido2Ctap2Engine {
     }
 
     private fun sendHidCommand(cmd: Byte, payload: ByteArray): ByteArray {
-      val packetSize = 64
       val initPkt = ByteArray(packetSize)
       System.arraycopy(cid, 0, initPkt, 0, 4)
       initPkt[4] = cmd
@@ -474,23 +501,33 @@ object Fido2Ctap2Engine {
         offset += chunk
       }
 
-      // Read response packets (ignoring CTAPHID_KEEPALIVE 0xBB while waiting for touch)
+      // Read response packets (ignoring mismatched CIDs and CTAPHID_KEEPALIVE 0xBB while waiting for touch)
       while (true) {
         val firstIn = readPacket(packetSize)
+        if (!matchesCid(firstIn)) continue
         val respCmd = firstIn[4]
         if (respCmd == 0xBB.toByte()) continue // Keep-alive while user touches key
+        if (respCmd == 0xBF.toByte()) {
+          val errCode = firstIn[7].toInt() and 0xFF
+          throw IllegalStateException("USB CTAPHID transport error 0x${errCode.toString(16).uppercase()}")
+        }
         val totalLen = ((firstIn[5].toInt() and 0xFF) shl 8) or (firstIn[6].toInt() and 0xFF)
         val out = ByteArrayOutputStream(totalLen)
         val firstRead = minOf(totalLen, packetSize - 7)
         out.write(firstIn, 7, firstRead)
         while (out.size() < totalLen) {
           val contIn = readPacket(packetSize)
+          if (!matchesCid(contIn)) continue
+          if (contIn[4] == 0xBB.toByte()) continue
           val rem = minOf(totalLen - out.size(), packetSize - 5)
           out.write(contIn, 5, rem)
         }
         return out.toByteArray()
       }
     }
+
+    private fun matchesCid(pkt: ByteArray): Boolean =
+      pkt.size >= 7 && pkt[0] == cid[0] && pkt[1] == cid[1] && pkt[2] == cid[2] && pkt[3] == cid[3]
 
     private fun writePacket(pkt: ByteArray) {
       val sent = connection.bulkTransfer(epOut, pkt, pkt.size, 5000)
@@ -499,7 +536,7 @@ object Fido2Ctap2Engine {
 
     private fun readPacket(size: Int): ByteArray {
       val buf = ByteArray(size)
-      val read = connection.bulkTransfer(epIn, buf, buf.size, 20_000)
+      val read = connection.bulkTransfer(epIn, buf, buf.size, 25_000)
       if (read < 0) throw IllegalStateException("Timed out waiting for USB security key touch")
       return buf
     }
@@ -560,13 +597,22 @@ object Fido2Ctap2Engine {
     }
   }
 
-  // --- Minimal RFC 8949 CBOR Encoder & Decoder for CTAP2 ---
+  // --- Strict Canonical RFC 8949 / CTAP2 CBOR Encoder & Decoder ---
 
   private object CborCodec {
     fun encode(value: Any?): ByteArray {
       val out = ByteArrayOutputStream()
       writeValue(DataOutputStream(out), value)
       return out.toByteArray()
+    }
+
+    private fun compareCborBytes(a: ByteArray, b: ByteArray): Int {
+      if (a.size != b.size) return a.size - b.size
+      for (i in a.indices) {
+        val diff = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
+        if (diff != 0) return diff
+      }
+      return 0
     }
 
     private fun writeValue(dos: DataOutputStream, value: Any?) {
@@ -589,9 +635,13 @@ object Fido2Ctap2Engine {
           value.forEach { writeValue(dos, it) }
         }
         is Map<*, *> -> {
-          writeHeader(dos, 5, value.size.toLong())
-          for ((k, v) in value) {
-            writeValue(dos, k)
+          // CTAP2 requires strict canonical CBOR map key ordering (shortest encoded key first, then unsigned byte order)
+          val sortedEntries = value.entries
+            .map { (k, v) -> encode(k) to v }
+            .sortedWith { a, b -> compareCborBytes(a.first, b.first) }
+          writeHeader(dos, 5, sortedEntries.size.toLong())
+          for ((encodedKey, v) in sortedEntries) {
+            dos.write(encodedKey)
             writeValue(dos, v)
           }
         }
