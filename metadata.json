@@ -1,0 +1,6 @@
+{
+  "name": "Bastion Shell",
+  "description": "Multi-protocol SSH, SFTP, FTP, VNC, and RDP remote terminal client with an end-to-end encrypted cross-device key vault and Biometric/FIDO2 ed25519-sk authentication.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,173 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidVaultConfig(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.saltBase64 is string && data.saltBase64.size() >= 1 && data.saltBase64.size() <= 256 &&
+             data.iterations is int && data.iterations >= 100000 && data.iterations <= 1000000 &&
+             data.verifierCiphertext is string && data.verifierCiphertext.size() >= 1 && data.verifierCiphertext.size() <= 1024 &&
+             data.verifierIv is string && data.verifierIv.size() >= 1 && data.verifierIv.size() <= 128 &&
+             data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSessionProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.groupName is string && data.groupName.size() <= 40 &&
+             data.protocol is string && data.protocol in ['SSH', 'SFTP', 'FTP', 'VNC', 'RDP'] &&
+             data.host is string && data.host.size() >= 1 && data.host.size() <= 255 &&
+             data.port is int && data.port >= 1 && data.port <= 65535 &&
+             data.username is string && data.username.size() <= 128 &&
+             data.authType is string && data.authType in ['PASSWORD', 'VAULT_KEY', 'BIOMETRIC_KEY', 'FIDO2_SK', 'NONE'] &&
+             data.linkedKeyId is string && data.linkedKeyId.size() <= 128 &&
+             data.pinned is bool &&
+             data.encryptedSecrets is string && data.encryptedSecrets.size() <= 16384 &&
+             data.secretsIv is string && data.secretsIv.size() <= 128 &&
+             (!('lastConnectedAt' in data) || data.lastConnectedAt == null || isValidTimestamp(data.lastConnectedAt)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStoredKey(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+             data.keyType is string && data.keyType in ['ED25519', 'ECDSA_P256', 'RSA_4096', 'BIOMETRIC_ECDSA', 'FIDO2_ED25519_SK', 'FIDO2_ECDSA_SK'] &&
+             data.publicKeyOpenSsh is string && data.publicKeyOpenSsh.size() >= 1 && data.publicKeyOpenSsh.size() <= 4096 &&
+             data.fingerprintSha256 is string && data.fingerprintSha256.size() >= 1 && data.fingerprintSha256.size() <= 128 &&
+             data.deviceOnly is bool &&
+             data.deviceLabel is string && data.deviceLabel.size() <= 80 &&
+             data.rpId is string && data.rpId.size() <= 128 &&
+             data.encryptedKeyMaterial is string && data.encryptedKeyMaterial.size() <= 32768 &&
+             data.materialIv is string && data.materialIv.size() <= 128 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidKnownHost(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.hostPort is string && data.hostPort.size() >= 1 && data.hostPort.size() <= 265 &&
+             data.algorithm is string && data.algorithm.size() >= 1 && data.algorithm.size() <= 64 &&
+             data.fingerprintSha256 is string && data.fingerprintSha256.size() >= 1 && data.fingerprintSha256.size() <= 128 &&
+             data.publicKeyBase64 is string && data.publicKeyBase64.size() >= 1 && data.publicKeyBase64.size() <= 4096 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // 1. Per-user E2EE Vault Config (/users/{userId}/vault/config)
+    match /users/{userId}/vault/{vaultDocId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(vaultDocId);
+      allow create: if isOwner(userId) &&
+                       vaultDocId == 'config' &&
+                       incoming().keys().hasAll(['userId', 'saltBase64', 'iterations', 'verifierCiphertext', 'verifierIv', 'schemaVersion', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'saltBase64', 'iterations', 'verifierCiphertext', 'verifierIv', 'schemaVersion', 'createdAt', 'updatedAt']) &&
+                       isValidVaultConfig(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       vaultDocId == 'config' &&
+                       isValidVaultConfig(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['saltBase64', 'iterations', 'verifierCiphertext', 'verifierIv', 'schemaVersion', 'updatedAt']);
+      allow delete: if isOwner(userId) && vaultDocId == 'config';
+    }
+
+    // 2. Per-user Saved Session Profiles (/users/{userId}/profiles/{profileId})
+    match /users/{userId}/profiles/{profileId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(profileId);
+      allow create: if isOwner(userId) &&
+                       isValidId(profileId) &&
+                       incoming().keys().hasAll(['userId', 'name', 'groupName', 'protocol', 'host', 'port', 'username', 'authType', 'linkedKeyId', 'pinned', 'encryptedSecrets', 'secretsIv', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'name', 'groupName', 'protocol', 'host', 'port', 'username', 'authType', 'linkedKeyId', 'pinned', 'encryptedSecrets', 'secretsIv', 'lastConnectedAt', 'createdAt', 'updatedAt']) &&
+                       isValidSessionProfile(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(profileId) &&
+                       isValidSessionProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['lastConnectedAt', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['encryptedSecrets', 'secretsIv', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'groupName', 'protocol', 'host', 'port', 'username', 'authType', 'linkedKeyId', 'pinned', 'encryptedSecrets', 'secretsIv', 'lastConnectedAt', 'updatedAt'])
+                       );
+      allow delete: if isOwner(userId) && isValidId(profileId);
+    }
+
+    // 3. Per-user Encrypted Key Vault (/users/{userId}/keys/{keyId})
+    match /users/{userId}/keys/{keyId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(keyId);
+      allow create: if isOwner(userId) &&
+                       isValidId(keyId) &&
+                       incoming().keys().hasAll(['userId', 'label', 'keyType', 'publicKeyOpenSsh', 'fingerprintSha256', 'deviceOnly', 'deviceLabel', 'rpId', 'encryptedKeyMaterial', 'materialIv', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'label', 'keyType', 'publicKeyOpenSsh', 'fingerprintSha256', 'deviceOnly', 'deviceLabel', 'rpId', 'encryptedKeyMaterial', 'materialIv', 'createdAt', 'updatedAt']) &&
+                       isValidStoredKey(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(keyId) &&
+                       isValidStoredKey(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().keyType == existing().keyType &&
+                       incoming().publicKeyOpenSsh == existing().publicKeyOpenSsh &&
+                       incoming().fingerprintSha256 == existing().fingerprintSha256 &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly(['label', 'deviceLabel', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['encryptedKeyMaterial', 'materialIv', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['label', 'deviceLabel', 'encryptedKeyMaterial', 'materialIv', 'updatedAt'])
+                       );
+      allow delete: if isOwner(userId) && isValidId(keyId);
+    }
+
+    // 4. Per-user Synced Known Hosts (/users/{userId}/knownHosts/{hostId})
+    match /users/{userId}/knownHosts/{hostId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(hostId);
+      allow create: if isOwner(userId) &&
+                       isValidId(hostId) &&
+                       incoming().keys().hasAll(['userId', 'hostPort', 'algorithm', 'fingerprintSha256', 'publicKeyBase64', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'hostPort', 'algorithm', 'fingerprintSha256', 'publicKeyBase64', 'createdAt', 'updatedAt']) &&
+                       isValidKnownHost(incoming(), userId);
+      allow update: if isOwner(userId) &&
+                       isValidId(hostId) &&
+                       isValidKnownHost(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().hostPort == existing().hostPort &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['algorithm', 'fingerprintSha256', 'publicKeyBase64', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(hostId);
+    }
+  }
+}

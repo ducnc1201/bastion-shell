@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Bastion Shell</string>
+    <string name="nav_hosts">Hosts</string>
+    <string name="nav_workspace">Workspace</string>
+    <string name="nav_keys">Keys</string>
+    <string name="nav_settings">Settings</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="vault_title_setup">Create Your Vault</string>
+    <string name="vault_title_unlock">Unlock Vault</string>
+    <string name="vault_biometric_unlock">Unlock with Biometrics</string>
+    <string name="action_quick_connect">Quick Connect</string>
+    <string name="action_add_host">Add Host</string>
+    <string name="action_new_key">New Key</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="cd_protocol_icon">Protocol icon</string>
+    <string name="cd_close_tab">Close session tab</string>
+    <string name="cd_copy_public_key">Copy OpenSSH public key</string>
+    <string name="cd_pin_profile">Toggle pinned host</string>
+    <string name="cd_lock_vault">Lock encrypted vault</string>
+</resources>

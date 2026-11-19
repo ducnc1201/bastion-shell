@@ -1,0 +1,96 @@
+{
+  "entities": {
+    "VaultConfig": {
+      "title": "VaultConfig",
+      "description": "Per-user zero-knowledge E2EE vault configuration containing PBKDF2 salt, iteration count, and AES-256-GCM passphrase verifier.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "saltBase64": { "type": "string", "description": "Base64-encoded random salt for PBKDF2-HMAC-SHA256." },
+        "iterations": { "type": "integer", "description": "PBKDF2 iteration count." },
+        "verifierCiphertext": { "type": "string", "description": "AES-256-GCM ciphertext of known verifier token." },
+        "verifierIv": { "type": "string", "description": "Base64-encoded 96-bit AES-GCM IV for verifier." },
+        "schemaVersion": { "type": "integer", "description": "Vault encryption schema version." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "saltBase64", "iterations", "verifierCiphertext", "verifierIv", "schemaVersion", "createdAt", "updatedAt"]
+    },
+    "SessionProfile": {
+      "title": "SessionProfile",
+      "description": "Saved remote server session profile supporting SSH, SFTP, FTP, VNC, and RDP with E2EE encrypted secrets payload.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Display name of the saved host profile." },
+        "groupName": { "type": "string", "description": "Optional group or environment tag." },
+        "protocol": { "type": "string", "enum": ["SSH", "SFTP", "FTP", "VNC", "RDP"], "description": "Remote connection protocol." },
+        "host": { "type": "string", "description": "Hostname or IP address." },
+        "port": { "type": "integer", "description": "TCP port number (1-65535)." },
+        "username": { "type": "string", "description": "Remote account username." },
+        "authType": { "type": "string", "enum": ["PASSWORD", "VAULT_KEY", "BIOMETRIC_KEY", "FIDO2_SK", "NONE"], "description": "Authentication strategy." },
+        "linkedKeyId": { "type": "string", "description": "Referenced StoredKey document ID when using key auth." },
+        "pinned": { "type": "boolean", "description": "Whether profile is pinned to favorites." },
+        "encryptedSecrets": { "type": "string", "description": "AES-256-GCM Base64 ciphertext of password and protocol options JSON." },
+        "secretsIv": { "type": "string", "description": "Base64-encoded 96-bit AES-GCM IV for encryptedSecrets." },
+        "lastConnectedAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp of last connection." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "name", "groupName", "protocol", "host", "port", "username", "authType", "linkedKeyId", "pinned", "encryptedSecrets", "secretsIv", "createdAt", "updatedAt"]
+    },
+    "StoredKey": {
+      "title": "StoredKey",
+      "description": "Cryptographic SSH key entry: synced E2EE software keypair, device-bound Android Biometric Keystore key, or synced FIDO2 ed25519-sk/ecdsa-sk key handle.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "label": { "type": "string", "description": "User-assigned key name." },
+        "keyType": { "type": "string", "enum": ["ED25519", "ECDSA_P256", "RSA_4096", "BIOMETRIC_ECDSA", "FIDO2_ED25519_SK", "FIDO2_ECDSA_SK"], "description": "Key algorithm and backing type." },
+        "publicKeyOpenSsh": { "type": "string", "description": "OpenSSH authorized_keys formatted public key string." },
+        "fingerprintSha256": { "type": "string", "description": "SHA-256 public key fingerprint." },
+        "deviceOnly": { "type": "boolean", "description": "True if private key is hardware-bound to a single device Keystore." },
+        "deviceLabel": { "type": "string", "description": "Human-readable device model or security key label." },
+        "rpId": { "type": "string", "description": "FIDO2 application relying party ID (e.g., ssh:)." },
+        "encryptedKeyMaterial": { "type": "string", "description": "AES-256-GCM Base64 ciphertext of PEM private key or FIDO2 key handle JSON." },
+        "materialIv": { "type": "string", "description": "Base64-encoded 96-bit AES-GCM IV for encryptedKeyMaterial." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "label", "keyType", "publicKeyOpenSsh", "fingerprintSha256", "deviceOnly", "deviceLabel", "rpId", "encryptedKeyMaterial", "materialIv", "createdAt", "updatedAt"]
+    },
+    "KnownHost": {
+      "title": "KnownHost",
+      "description": "Synced SSH TOFU (Trust On First Use) host key fingerprint record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "hostPort": { "type": "string", "description": "Normalized host:port identifier." },
+        "algorithm": { "type": "string", "description": "SSH host key algorithm name." },
+        "fingerprintSha256": { "type": "string", "description": "SHA-256 host key fingerprint." },
+        "publicKeyBase64": { "type": "string", "description": "Base64-encoded raw SSH host public key blob." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "hostPort", "algorithm", "fingerprintSha256", "publicKeyBase64", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/vault/{vaultDocId}": {
+      "schema": { "$ref": "#/entities/VaultConfig" },
+      "description": "Per-user E2EE vault configuration document (doc ID: config)."
+    },
+    "/users/{userId}/profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/SessionProfile" },
+      "description": "Per-user saved remote server profiles with encrypted secrets."
+    },
+    "/users/{userId}/keys/{keyId}": {
+      "schema": { "$ref": "#/entities/StoredKey" },
+      "description": "Per-user encrypted private keys, Biometric Keystore metadata, and FIDO2 SK key handles."
+    },
+    "/users/{userId}/knownHosts/{hostId}": {
+      "schema": { "$ref": "#/entities/KnownHost" },
+      "description": "Per-user synced SSH known hosts TOFU fingerprints."
+    }
+  }
+}
